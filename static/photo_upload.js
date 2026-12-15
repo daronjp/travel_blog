@@ -3,11 +3,16 @@
 // The photo never passes through the Heroku app, so Heroku's 30-second
 // request limit no longer applies.
 
-// Longest side of the uploaded photo in pixels. Big enough to look sharp
-// full-screen on large monitors, but a fraction of a phone original's size.
-// Set to 0 to upload untouched originals.
-var MAX_DIMENSION = 3000;
-var JPEG_QUALITY = 0.9;
+// Size choices shown in the "Upload size" dropdown. maxDimension is the
+// longest side in pixels (0 = upload the untouched original); quality is
+// JPEG compression from 0 to 1. Edit or add presets here.
+var PRESETS = {
+  original: { label: 'Original (full quality)', maxDimension: 0,    quality: 1 },
+  high:     { label: 'High – 3000px',           maxDimension: 3000, quality: 0.9 },
+  medium:   { label: 'Medium – 2000px',         maxDimension: 2000, quality: 0.85 },
+  small:    { label: 'Small – 1400px (bad connection)', maxDimension: 1400, quality: 0.8 }
+};
+var DEFAULT_PRESET = 'original';
 var MAX_ATTEMPTS = 4;
 
 (function () {
@@ -20,14 +25,35 @@ var MAX_ATTEMPTS = 4;
 
   function setStatus(text) { if (status) status.textContent = text; }
 
+  // Build the "Upload size" dropdown and remember the last choice on this device.
+  var sizeSelect = document.getElementById('upload-size');
+  if (sizeSelect) {
+    Object.keys(PRESETS).forEach(function (k) {
+      var opt = document.createElement('option');
+      opt.value = k; opt.textContent = PRESETS[k].label;
+      sizeSelect.appendChild(opt);
+    });
+    var saved = null;
+    try { saved = localStorage.getItem('uploadSize'); } catch (e) {}
+    sizeSelect.value = PRESETS[saved] ? saved : DEFAULT_PRESET;
+    sizeSelect.addEventListener('change', function () {
+      try { localStorage.setItem('uploadSize', sizeSelect.value); } catch (e) {}
+    });
+  }
+
+  function currentPreset() {
+    return PRESETS[sizeSelect && sizeSelect.value] || PRESETS[DEFAULT_PRESET];
+  }
+
   function maybeResize(file) {
-    if (!MAX_DIMENSION || file.type !== 'image/jpeg' || !window.createImageBitmap) {
+    var preset = currentPreset();
+    if (!preset.maxDimension || file.type !== 'image/jpeg' || !window.createImageBitmap) {
       return Promise.resolve(file);
     }
     // imageOrientation applies the phone's EXIF rotation, so the saved
     // pixels are already the right way up.
     return createImageBitmap(file, { imageOrientation: 'from-image' }).then(function (bmp) {
-      var scale = Math.min(1, MAX_DIMENSION / Math.max(bmp.width, bmp.height));
+      var scale = Math.min(1, preset.maxDimension / Math.max(bmp.width, bmp.height));
       var canvas = document.createElement('canvas');
       canvas.width = Math.round(bmp.width * scale);
       canvas.height = Math.round(bmp.height * scale);
@@ -36,7 +62,7 @@ var MAX_ATTEMPTS = 4;
         canvas.toBlob(function (blob) {
           // Keep the original if re-encoding somehow made it bigger.
           resolve(blob && blob.size < file.size ? blob : file);
-        }, 'image/jpeg', JPEG_QUALITY);
+        }, 'image/jpeg', preset.quality);
       });
     }).catch(function () { return file; });
   }
@@ -104,7 +130,9 @@ var MAX_ATTEMPTS = 4;
       setStatus('Saving…');
       form.submit();
     }).catch(function (err) {
-      setStatus('Upload failed: ' + err.message + '. Please try again.');
+      var tip = sizeSelect && sizeSelect.value !== 'small'
+        ? ' Try again, or pick a smaller upload size.' : ' Please try again.';
+      setStatus('Upload failed: ' + err.message + '.' + tip);
       if (button) button.disabled = false;
     });
   });
