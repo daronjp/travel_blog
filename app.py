@@ -6,6 +6,7 @@ from flask import Flask, request, jsonify, render_template, redirect
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, logout_user, login_required, current_user, login_user
 import boto3
+from botocore.config import Config
 import io
 
 from PIL import Image, ExifTags
@@ -34,6 +35,16 @@ s3_resource = boto3.resource(
 s3_client = boto3.client('s3',
                          aws_access_key_id=S3_KEY,
                          aws_secret_access_key=S3_SECRET)
+
+# Client that signs upload URLs for the S3 Transfer Acceleration endpoint
+# (trip-blog.s3-accelerate.amazonaws.com), so browsers far from us-west-2
+# enter AWS's network at a nearby edge location.
+s3_accel_client = boto3.client('s3',
+                               region_name='us-west-2',
+                               aws_access_key_id=S3_KEY,
+                               aws_secret_access_key=S3_SECRET,
+                               config=Config(signature_version='s3v4',
+                                             s3={'use_accelerate_endpoint': True}))
 
 bucket = s3_resource.Bucket('trip-blog')
 
@@ -106,53 +117,79 @@ def photo_to_db(photo_url, subtitle, location_id):
         return(str(e))
 
 def photo_to_s3(in_mem_file, photo_url):
-    try:
-        s3_client.upload_fileobj(
-        in_mem_file,
-        'trip-blog',
-        photo_url
-        )
-    except Exception as e:
-        return (str(e))
+    # Let errors propagate so a failed upload is never saved to the database.
+    s3_client.upload_fileobj(in_mem_file, 'trip-blog', photo_url)
+
+def photo_prefix(id_, ida_, idl_):
+    return f'trips/{id_}/adventures/{ida_}/locations/{idl_}/'
 
 def upload_photo(request, id_, ida_, idl_, edit=False):
+    """Save a photo that the browser already uploaded straight to S3.
+
+    The browser sends the S3 key in the hidden 's3_key' field. If JavaScript
+    was unavailable, fall back to the old path (file sent through this app)."""
     subtitle=request.form.get('subtitle')
     location_id=request.form.get('location_id')
-    user_file=request.files["user_file"]
-    photo_url = name_photo(user_file, request.form.get('photo_url'), id_, ida_, idl_)
-    image=Image.open(user_file)
-    format = image.format
-    in_mem_file = io.BytesIO()
-    for orientation in ExifTags.TAGS.keys():
-        if ExifTags.TAGS[orientation]=='Orientation':
-            break
-    if image._getexif() is not None:
-        exif=dict(image._getexif().items())
+    s3_key = request.form.get('s3_key')
 
-        if exif[orientation] == 3:
-            image=image.rotate(180, expand=True)
-        elif exif[orientation] == 6:
-            image=image.rotate(270, expand=True)
-        elif exif[orientation] == 8:
-            image=image.rotate(90, expand=True)
+    if s3_key:
+        if not s3_key.startswith(photo_prefix(id_, ida_, idl_)):
+            raise ValueError('Unexpected photo key')
+        # Confirms the upload really reached S3 (raises if it didn't).
+        s3_client.head_object(Bucket='trip-blog', Key=s3_key)
+        photo_url = s3_key
+    else:
+        user_file=request.files["user_file"]
+        photo_url = name_photo(user_file.mimetype, request.form.get('photo_url'), id_, ida_, idl_)
+        image=Image.open(user_file)
+        format = image.format
+        in_mem_file = io.BytesIO()
+        for orientation in ExifTags.TAGS.keys():
+            if ExifTags.TAGS[orientation]=='Orientation':
+                break
+        exif = image._getexif() if hasattr(image, '_getexif') else None
+        if exif is not None:
+            rotation = dict(exif.items()).get(orientation)
+            if rotation == 3:
+                image=image.rotate(180, expand=True)
+            elif rotation == 6:
+                image=image.rotate(270, expand=True)
+            elif rotation == 8:
+                image=image.rotate(90, expand=True)
+        image.save(in_mem_file, format=format)
+        in_mem_file.seek(0)
+        photo_to_s3(in_mem_file, photo_url)
 
-    image.save(in_mem_file, format=format)
-    in_mem_file.seek(0)
-    photo_to_s3(in_mem_file, photo_url)
     if not edit:
         photo_to_db(photo_url, subtitle, location_id)
         return redirect(f'/trips/{id_}/adventures/{ida_}/locations/{idl_}')
 
     return photo_url
 
-def name_photo(user_file, photo_url, id_, ida_, idl_):
+def name_photo(mimetype, photo_url, id_, ida_, idl_):
     photo_url = f'trips/{id_}/adventures/{ida_}/locations/{idl_}/{photo_url}_{int(time.time())}'
-    if user_file.mimetype == 'image/png':
+    if mimetype == 'image/png':
         photo_url += '.png'
-    elif user_file.mimetype == 'image/jpeg':
+    elif mimetype == 'image/jpeg':
         photo_url += '.jpg'
 
     return photo_url
+
+@app.route("/trips/<id_>/adventures/<ida_>/locations/<idl_>/photos/presign", methods=['POST'])
+def presign_photo_upload(id_, ida_, idl_):
+    """Give the browser a short-lived URL to PUT one photo directly into S3."""
+    if not current_user.is_authenticated:
+        return jsonify({'error': 'not logged in'}), 401
+    data = request.get_json(force=True)
+    content_type = data.get('content_type', '')
+    if content_type not in ('image/jpeg', 'image/png'):
+        return jsonify({'error': 'Only JPEG and PNG photos are supported'}), 400
+    key = name_photo(content_type, data.get('photo_name') or 'photo', id_, ida_, idl_)
+    url = s3_accel_client.generate_presigned_url(
+        'put_object',
+        Params={'Bucket': 'trip-blog', 'Key': key, 'ContentType': content_type},
+        ExpiresIn=3600)
+    return jsonify({'key': key, 'url': url})
 
 @app.route("/trips/<id_>/adventures/<ida_>/locations/<idl_>/photos/new",methods=['GET', 'POST'])
 def add_photo_form(id_, ida_, idl_):
@@ -176,11 +213,10 @@ def edit_photo_form(id_, ida_, idl_, idp_):
         return redirect('/trips')
     if request.method == 'POST':
         subtitle=request.form.get('subtitle')
-        user_file = request.files['user_file']
-        user_file.seek(0, os.SEEK_END)
-        file_attached = True
-        if user_file.tell() == 0:
-            file_attached = False
+        file_attached = bool(request.form.get('s3_key'))
+        user_file = request.files.get('user_file')
+        if not file_attached and user_file and user_file.filename:
+            file_attached = True
         photo=Photo.query.filter_by(id=idp_).first()
         if file_attached:
             purl = upload_photo(request, id_, ida_, idl_, edit=True)
